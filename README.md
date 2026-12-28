@@ -94,3 +94,7 @@ data, metadata and directory changes, including by root. The guest maps
 legacy files to 0644, directories and executables to 0755, `/tmp` to
 0777 and `/etc/passwd` to 0600. The guest VFS checks caller credentials.
 Image tools are trusted offline editors.
+
+### System directory links
+
+EFS inode type 3 stores an immutable, NUL-terminated relative target inline in the extent array. The byte size excludes the terminator and no blocks are allocated. Only the root links `/lib`, `/lib64` and `/include` to the matching directories in `usr/` are supported. Use `efsctl symlink IMAGE usr/lib /lib` to create one and `efsctl readlink IMAGE /lib` to inspect it. Older EFS drivers reject volumes using this extension. Upgrade EFS tools and the kernel together.

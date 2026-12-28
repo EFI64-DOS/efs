@@ -16,7 +16,7 @@ extern "C" {
 #define EFS_INLINE 8u
 #define EFS_EXTRA 170u
 
-enum { EFS_FREE = 0, EFS_FILE = 1, EFS_DIR = 2 };
+enum { EFS_FREE = 0, EFS_FILE = 1, EFS_DIR = 2, EFS_SYMLINK = 3 };
 enum {
     EFS_OK = 0, EFS_INVALID = -1, EFS_IO = -2, EFS_CORRUPT = -3,
     EFS_NOMEM = -4, EFS_FULL = -5, EFS_NOTFOUND = -6, EFS_EXISTS = -7,
@@ -83,6 +83,8 @@ enum { EFS_PERMISSIONS=1, EFS_IMMUTABLE=2 };
 int efs_setattr(Efs *fs,const char *path,uint32_t uid,uint32_t gid,uint16_t permissions);
 int efs_create_as(Efs *fs,const char *path,uint32_t mode,uint32_t uid,uint32_t gid,uint16_t permissions);
 int efs_touch(Efs *fs, const char *path);
+int efs_symlink(Efs *fs, const char *target, const char *path);
+int efs_lstat(Efs *fs, const char *path, EfsInode *out);
 int efs_stat(Efs *fs, const char *path, EfsInode *out);
 int efs_create(Efs *fs, const char *path, uint32_t mode);
 // Prefer exact spellings, with ASCII case folding for DOS callers.

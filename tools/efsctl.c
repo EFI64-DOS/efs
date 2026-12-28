@@ -73,6 +73,15 @@ static int get(Efs *fs, const char *src, const char *dst) {
 
 static int run(Efs *fs, int argc, char **argv) {
     const char *cmd = argv[1], *path = argc > 3 ? argv[3] : "/";
+    if (!strcmp(cmd, "symlink")) return efs_symlink(fs, path, argv[4]);
+    if (!strcmp(cmd, "readlink")) {
+        EfsInode n;
+        int rc = efs_lstat(fs,path,&n);
+        if (rc) return rc;
+        if (n.mode != EFS_SYMLINK) return EFS_INVALID;
+        puts((const char *)n.extents);
+        return EFS_OK;
+    }
     if (!strcmp(cmd, "mkdir")) return efs_create(fs, path, EFS_DIR);
     if (!strcmp(cmd, "rm")) return efs_remove(fs, path);
     if (!strcmp(cmd, "put")) return put(fs, path, argv[4]);
@@ -96,15 +105,16 @@ int main(int argc, char **argv) {
     const char *cmd = argc >= 3 ? argv[1] : "";
     int mkfs = !strcmp(cmd, "mkfs");
     int edit = !strcmp(cmd, "mkdir") || !strcmp(cmd, "rm");
-    int put_file = !strcmp(cmd, "put");
+    int put_file = !strcmp(cmd, "put") || !strcmp(cmd, "symlink");
     if (!((mkfs && (argc == 4 || argc == 5)) ||
           (!strcmp(cmd, "info") && argc == 3) ||
           (!strcmp(cmd, "ls") && (argc == 3 || argc == 4)) ||
-          ((edit || !strcmp(cmd, "cat")) && argc == 4) ||
+          ((edit || !strcmp(cmd, "readlink") || !strcmp(cmd, "cat")) && argc == 4) ||
           ((put_file || !strcmp(cmd, "get")) && argc == 5))) {
         fputs("Usage: efsctl mkfs IMAGE BLOCKS [INODES]\n"
               "       efsctl info IMAGE | ls IMAGE [DIR]\n"
-              "       efsctl mkdir|rm|cat IMAGE PATH\n"
+              "       efsctl symlink IMAGE TARGET PATH\n"
+              "       efsctl mkdir|rm|cat|readlink IMAGE PATH\n"
               "       efsctl put IMAGE HOST_FILE PATH | get IMAGE PATH HOST_FILE\n", stderr);
         return 2;
     }

@@ -159,10 +159,22 @@ static int valid_block(Efs *fs, uint64_t b) {
     return b >= fs->sb.data_start_blk && b < fs->sb.total_blocks;
 }
 
+// Root directory links only. Targets are relative so FUSE stays on the volume.
+static int link_target(const char *s) {
+    return !strcmp(s,"usr/lib") || !strcmp(s,"usr/lib64") || !strcmp(s,"usr/include");
+}
+
 static int load(Efs *fs, uint32_t id, Node *n) {
     TRY(inode_io(fs, id, &n->inode, 0));
     EfsInode *in = &n->inode;
     n->extra.count = 0;
+    if (in->mode == EFS_SYMLINK) {
+        const char *s = (const char *)in->extents;
+        if (in->extent_count || in->allocated_blocks || in->indirect_ext_blk ||
+            !(in->flags & EFS_IMMUTABLE) || in->size_bytes >= sizeof in->extents ||
+            s[in->size_bytes] || strlen(s) != in->size_bytes || !link_target(s)) return EFS_CORRUPT;
+        return EFS_OK;
+    }
     if (in->mode > EFS_DIR || in->extent_count > EFS_INLINE) return EFS_CORRUPT;
     if (in->indirect_ext_blk) {
         if (!valid_block(fs, in->indirect_ext_blk) || in->extent_count != EFS_INLINE)
@@ -270,7 +282,8 @@ static int check_volume(Efs *fs, Reference *refs) {
             uint32_t child = ent.inode_num;
             if (!child) continue;
             if (child == EFS_ROOT || child > fs->sb.inode_count || refs[child].parent ||
-                (ent.file_type != EFS_FILE && ent.file_type != EFS_DIR) ||
+                (ent.file_type != EFS_FILE && ent.file_type != EFS_DIR &&
+                 !(id == EFS_ROOT && ent.file_type == EFS_SYMLINK)) ||
                 !valid_name(ent.name, ent.name_len) || ent.name[ent.name_len]) return EFS_CORRUPT;
             refs[child].parent = (uint32_t)id;
             refs[child].expected = ent.file_type;
@@ -450,7 +463,7 @@ typedef struct {
     size_t len;
 } Lookup;
 
-static int walk(Efs *fs, const char *path, Lookup *at, Node *node, uint32_t forbidden) {
+static int walk(Efs *fs, const char *path, Lookup *at, Node *node, uint32_t forbidden, int follow) {
     if (!fs || !path || !*path) return EFS_INVALID;
     *at = (Lookup){.id = EFS_ROOT};
     TRY(load(fs, at->id, node));
@@ -466,6 +479,17 @@ static int walk(Efs *fs, const char *path, Lookup *at, Node *node, uint32_t forb
         TRY(find_entry(fs, node, at->name, at->len, &at->slot, &at->id));
         if (!at->id) return EFS_NOTFOUND;
         TRY(load(fs, at->id, node));
+        if (node->inode.mode == EFS_SYMLINK && (*path || follow)) {
+            if (follow < 0 || at->parent != EFS_ROOT) return EFS_INVALID;
+            char target[sizeof node->inode.extents];
+            memcpy(target, node->inode.extents, sizeof target);
+            Lookup dest;
+            int rc = walk(fs, target, &dest, node, forbidden, -1);
+            if (rc == EFS_NOTFOUND) return EFS_NOTDIR;
+            TRY(rc);
+            if (node->inode.mode != EFS_DIR) return EFS_NOTDIR;
+            at->id = dest.id;
+        }
         if (*path && node->inode.mode != EFS_DIR) return EFS_NOTDIR;
         while (*path == '/' || *path == '\\') ++path;
     }
@@ -473,7 +497,7 @@ static int walk(Efs *fs, const char *path, Lookup *at, Node *node, uint32_t forb
 }
 
 static int resolve(Efs *fs, const char *path, Lookup *at, Node *node) {
-    return walk(fs, path, at, node, 0);
+    return walk(fs, path, at, node, 0, 1);
 }
 
 int efs_touch(Efs *fs, const char *path) {
@@ -484,6 +508,15 @@ int efs_touch(Efs *fs, const char *path) {
     if (node.inode.flags&EFS_IMMUTABLE) return EFS_READONLY;
     node.inode.modified_ts = now(&fs->dev);
     return inode_io(fs, at.id, &node.inode, 1);
+}
+
+int efs_lstat(Efs *fs, const char *path, EfsInode *out) {
+    Lookup at;
+    Node node;
+    if (!out) return EFS_INVALID;
+    TRY(walk(fs,path,&at,&node,0,0));
+    *out = node.inode;
+    return EFS_OK;
 }
 
 int efs_stat(Efs *fs, const char *path, EfsInode *out) {
@@ -513,12 +546,26 @@ int efs_create(Efs *fs, const char *path, uint32_t mode) {
     return efs_create_as(fs,path,mode,0,0,UINT16_MAX);
 }
 
+static int create_node(Efs *fs,const char *path,uint32_t mode,uint32_t uid,uint32_t gid,
+                       uint16_t permissions,const char *target);
+
+int efs_symlink(Efs *fs, const char *target, const char *path) {
+    if (!fs || !target || !link_target(target) || !path || *path != '/' ||
+        strcmp(path, target+3)) return EFS_INVALID;
+    return create_node(fs,path,EFS_SYMLINK,0,0,0777,target);
+}
+
 int efs_create_as(Efs *fs,const char *path,uint32_t mode,uint32_t uid,uint32_t gid,uint16_t permissions) {
     if (!fs || (mode != EFS_FILE && mode != EFS_DIR)) return EFS_INVALID;
+    return create_node(fs,path,mode,uid,gid,permissions,NULL);
+}
+
+static int create_node(Efs *fs,const char *path,uint32_t mode,uint32_t uid,uint32_t gid,
+                       uint16_t permissions,const char *target) {
     if (!fs->dev.write) return EFS_READONLY;
     Lookup at;
     Node dir;
-    int rc = resolve(fs, path, &at, &dir);
+    int rc = walk(fs, path, &at, &dir, 0, 0);
     if (!rc) return EFS_EXISTS;
     if (rc != EFS_NOTFOUND || at.name[at.len]) return rc;
     if (dir.inode.flags&EFS_IMMUTABLE) return EFS_READONLY;
@@ -541,6 +588,11 @@ int efs_create_as(Efs *fs,const char *path,uint32_t mode,uint32_t uid,uint32_t g
         inode.gid=gid;
         inode.permissions=permissions&0777;
         inode.flags=EFS_PERMISSIONS;
+    }
+    if (target) {
+        inode.flags |= EFS_IMMUTABLE;
+        inode.size_bytes = strlen(target);
+        memcpy(inode.extents, target, inode.size_bytes+1);
     }
     TRY(inode_io(fs, ent.inode_num, &inode, 1));
     TRY(transfer(fs, &dir, at.slot, NULL, &ent, sizeof(ent)));
@@ -589,11 +641,11 @@ int efs_rename(Efs *fs, const char *src, const char *dst) {
     if (!fs->dev.write) return EFS_READONLY;
     Lookup from, to;
     Node node, dir;
-    TRY(resolve(fs, src, &from, &node));
+    TRY(walk(fs, src, &from, &node, 0, 0));
     if (node.inode.flags&EFS_IMMUTABLE) return EFS_READONLY;
     if (from.id == EFS_ROOT) return EFS_INVALID;
     uint32_t mode = node.inode.mode;
-    int rc = walk(fs, dst, &to, &node, from.id);
+    int rc = walk(fs, dst, &to, &node, from.id, 0);
     if (!rc) {
         if (node.inode.flags&EFS_IMMUTABLE) return EFS_READONLY;
         if (to.id == EFS_ROOT) return EFS_INVALID;
@@ -632,7 +684,7 @@ int efs_remove(Efs *fs, const char *path) {
     if (!fs->dev.write) return EFS_READONLY;
     Node n, dir;
     Lookup at;
-    TRY(resolve(fs, path, &at, &n));
+    TRY(walk(fs, path, &at, &n, 0, 0));
     if (at.id == EFS_ROOT) return EFS_INVALID;
     if (n.inode.mode == EFS_DIR) TRY(empty_dir(fs, &n));
     TRY(load(fs, at.parent, &dir));

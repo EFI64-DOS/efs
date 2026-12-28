@@ -55,10 +55,10 @@ static int result(int rc) {
 static int attributes(const char *path, struct stat *st, struct fuse_file_info *fi) {
     (void)fi;
     EfsInode n;
-    int rc = efs_stat(fs, path, &n);
+    int rc = efs_lstat(fs, path, &n);
     if (rc) return result(rc);
     memset(st, 0, sizeof *st);
-    st->st_mode = n.mode == EFS_DIR ? S_IFDIR | 0755 : S_IFREG | 0644;
+    st->st_mode = n.mode == EFS_SYMLINK ? S_IFLNK | 0777 : n.mode == EFS_DIR ? S_IFDIR | 0755 : S_IFREG | 0644;
     st->st_nlink = n.mode == EFS_DIR ? 2 : 1;
     st->st_uid = getuid();
     st->st_gid = getgid();
@@ -164,7 +164,17 @@ static int space(const char *path, struct statvfs *st) {
     return 0;
 }
 
+static int read_link(const char *path, char *buf, size_t size) {
+    EfsInode n;
+    int rc = efs_lstat(fs, path, &n);
+    if (rc) return result(rc);
+    if (!size || n.mode != EFS_SYMLINK) return -EINVAL;
+    snprintf(buf,size,"%s",(const char *)n.extents);
+    return 0;
+}
+
 static const struct fuse_operations ops = {
+    .readlink = read_link,
     .getattr = attributes, .readdir = list_dir, .open = open_file, .create = create_file,
     .mkdir = create_dir, .unlink = remove_file, .rmdir = remove_dir, .rename = move_item,
     .truncate = resize_file, .read = read_file, .write = write_file,
