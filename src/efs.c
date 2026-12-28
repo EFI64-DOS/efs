@@ -476,6 +476,15 @@ static int resolve(Efs *fs, const char *path, Lookup *at, Node *node) {
     return walk(fs, path, at, node, 0);
 }
 
+int efs_touch(Efs *fs, const char *path) {
+    if (!fs->dev.write) return EFS_READONLY;
+    Node node;
+    Lookup at;
+    TRY(resolve(fs, path, &at, &node));
+    node.inode.modified_ts = now(&fs->dev);
+    return inode_io(fs, at.id, &node.inode, 1);
+}
+
 int efs_stat(Efs *fs, const char *path, EfsInode *out) {
     if (!out) return EFS_INVALID;
     Node node;

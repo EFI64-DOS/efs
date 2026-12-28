@@ -77,6 +77,7 @@ void efs_unmount(Efs *fs);
 const EfsSuperblock *efs_info(const Efs *fs);
 const char *efs_error(int result);
 
+int efs_touch(Efs *fs, const char *path);
 int efs_stat(Efs *fs, const char *path, EfsInode *out);
 int efs_create(Efs *fs, const char *path, uint32_t mode);
 // Prefer exact spellings, with ASCII case folding for DOS callers.
