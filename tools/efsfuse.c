@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-or-later
 #define _FILE_OFFSET_BITS 64
 #define _DEFAULT_SOURCE
 #define FUSE_DARWIN_ENABLE_EXTENSIONS 0

@@ -82,7 +82,7 @@ EFS1 has no journal, automatic repair, hard links or sparse files. Serialize acc
 
 ## License
 
-GPL-2.0-only. See [LICENSE](LICENSE).
+[GPL-2.0-only OR GPL-3.0-or-later](LICENSE).
 
 ## Guest ownership and permissions
 

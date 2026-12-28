@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-or-later
 // Allocation-free EFS1 reader shared by real-mode and UEFI loaders.
 // The caller supplies a 4 KiB buffer, partition-relative reads and a sink.
 #ifndef EFS_BOOT_H

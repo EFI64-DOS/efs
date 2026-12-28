@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-or-later
 #ifndef EFI64DOS_EFS_H
 #define EFI64DOS_EFS_H
 
