@@ -41,7 +41,9 @@ typedef struct {
     uint32_t mode, extent_count;
     uint64_t size_bytes, allocated_blocks, indirect_ext_blk;
     uint64_t created_ts, modified_ts;
-    uint8_t reserved[16];
+    uint32_t uid, gid;
+    uint16_t permissions, flags;
+    uint8_t reserved[4];
     EfsExtent extents[EFS_INLINE];
 } EfsInode;
 
@@ -77,6 +79,9 @@ void efs_unmount(Efs *fs);
 const EfsSuperblock *efs_info(const Efs *fs);
 const char *efs_error(int result);
 
+enum { EFS_PERMISSIONS=1, EFS_IMMUTABLE=2 };
+int efs_setattr(Efs *fs,const char *path,uint32_t uid,uint32_t gid,uint16_t permissions);
+int efs_create_as(Efs *fs,const char *path,uint32_t mode,uint32_t uid,uint32_t gid,uint16_t permissions);
 int efs_touch(Efs *fs, const char *path);
 int efs_stat(Efs *fs, const char *path, EfsInode *out);
 int efs_create(Efs *fs, const char *path, uint32_t mode);

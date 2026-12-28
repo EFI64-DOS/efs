@@ -481,6 +481,7 @@ int efs_touch(Efs *fs, const char *path) {
     Node node;
     Lookup at;
     TRY(resolve(fs, path, &at, &node));
+    if (node.inode.flags&EFS_IMMUTABLE) return EFS_READONLY;
     node.inode.modified_ts = now(&fs->dev);
     return inode_io(fs, at.id, &node.inode, 1);
 }
@@ -494,7 +495,25 @@ int efs_stat(Efs *fs, const char *path, EfsInode *out) {
     return EFS_OK;
 }
 
+int efs_setattr(Efs *fs,const char *path,uint32_t uid,uint32_t gid,uint16_t permissions) {
+    if (!fs || !fs->dev.write) return EFS_READONLY;
+    Node n;
+    Lookup at;
+    TRY(resolve(fs,path,&at,&n));
+    if (n.inode.flags&EFS_IMMUTABLE) return EFS_READONLY;
+    n.inode.uid=uid;
+    n.inode.gid=gid;
+    n.inode.permissions=permissions&0777;
+    n.inode.flags|=EFS_PERMISSIONS;
+    return inode_io(fs,at.id,&n.inode,1);
+}
+
 int efs_create(Efs *fs, const char *path, uint32_t mode) {
+    // Old callers (including image tools) retain the legacy defaults.
+    return efs_create_as(fs,path,mode,0,0,UINT16_MAX);
+}
+
+int efs_create_as(Efs *fs,const char *path,uint32_t mode,uint32_t uid,uint32_t gid,uint16_t permissions) {
     if (!fs || (mode != EFS_FILE && mode != EFS_DIR)) return EFS_INVALID;
     if (!fs->dev.write) return EFS_READONLY;
     Lookup at;
@@ -502,6 +521,7 @@ int efs_create(Efs *fs, const char *path, uint32_t mode) {
     int rc = resolve(fs, path, &at, &dir);
     if (!rc) return EFS_EXISTS;
     if (rc != EFS_NOTFOUND || at.name[at.len]) return rc;
+    if (dir.inode.flags&EFS_IMMUTABLE) return EFS_READONLY;
     EfsInode inode;
     uint64_t id;
     for (id = 2; id <= fs->sb.inode_count; ++id) {
@@ -516,6 +536,12 @@ int efs_create(Efs *fs, const char *path, uint32_t mode) {
     TRY(reserve(fs, &dir, ceil_div(end, EFS_BLOCK_SIZE)));
     uint64_t ts = now(&fs->dev);
     inode = (EfsInode){.mode = mode, .created_ts = ts, .modified_ts = ts};
+    if (permissions!=UINT16_MAX) {
+        inode.uid=uid;
+        inode.gid=gid;
+        inode.permissions=permissions&0777;
+        inode.flags=EFS_PERMISSIONS;
+    }
     TRY(inode_io(fs, ent.inode_num, &inode, 1));
     TRY(transfer(fs, &dir, at.slot, NULL, &ent, sizeof(ent)));
     if (end > dir.inode.size_bytes) dir.inode.size_bytes = end;
@@ -564,10 +590,12 @@ int efs_rename(Efs *fs, const char *src, const char *dst) {
     Lookup from, to;
     Node node, dir;
     TRY(resolve(fs, src, &from, &node));
+    if (node.inode.flags&EFS_IMMUTABLE) return EFS_READONLY;
     if (from.id == EFS_ROOT) return EFS_INVALID;
     uint32_t mode = node.inode.mode;
     int rc = walk(fs, dst, &to, &node, from.id);
     if (!rc) {
+        if (node.inode.flags&EFS_IMMUTABLE) return EFS_READONLY;
         if (to.id == EFS_ROOT) return EFS_INVALID;
         if (to.id == from.id) return EFS_OK;
         if (node.inode.mode != mode) return mode == EFS_DIR ? EFS_NOTDIR : EFS_ISDIR;
@@ -577,7 +605,10 @@ int efs_rename(Efs *fs, const char *src, const char *dst) {
                        .name_len = (uint16_t)to.len};
     memcpy(ent.name, to.name, to.len);
     if (!to.id && to.parent == from.parent) to.slot = from.slot;
+    TRY(load(fs,from.parent,&dir));
+    if (dir.inode.flags&EFS_IMMUTABLE) return EFS_READONLY;
     TRY(load(fs, to.parent, &dir));
+    if (dir.inode.flags&EFS_IMMUTABLE) return EFS_READONLY;
     uint64_t end = to.slot + sizeof(ent);
     TRY(reserve(fs, &dir, ceil_div(end, EFS_BLOCK_SIZE)));
     TRY(transfer(fs, &dir, to.slot, NULL, &ent, sizeof(ent)));
@@ -605,6 +636,7 @@ int efs_remove(Efs *fs, const char *path) {
     if (at.id == EFS_ROOT) return EFS_INVALID;
     if (n.inode.mode == EFS_DIR) TRY(empty_dir(fs, &n));
     TRY(load(fs, at.parent, &dir));
+    if ((dir.inode.flags|n.inode.flags)&EFS_IMMUTABLE) return EFS_READONLY;
     TRY(clear_slot(fs, &dir, at.slot));
     trim(fs, &n, 0);
     EfsInode empty = {0};
@@ -635,6 +667,7 @@ int efs_write(Efs *fs, const char *path, uint64_t offset, const void *data, size
     Lookup at;
     TRY(resolve(fs, path, &at, &n));
     if (n.inode.mode != EFS_FILE) return EFS_ISDIR;
+    if (n.inode.flags&EFS_IMMUTABLE) return EFS_READONLY;
     if (offset > n.inode.size_bytes) return EFS_INVALID;
     if (!length) return EFS_OK;
     uint64_t end = offset + length;
@@ -651,6 +684,7 @@ int efs_truncate(Efs *fs, const char *path, uint64_t size) {
     Lookup at;
     TRY(resolve(fs, path, &at, &n));
     if (n.inode.mode != EFS_FILE) return EFS_ISDIR;
+    if (n.inode.flags&EFS_IMMUTABLE) return EFS_READONLY;
     uint64_t old = n.inode.size_bytes;
     uint64_t blocks = ceil_div(size, EFS_BLOCK_SIZE);
     if (size > old) {

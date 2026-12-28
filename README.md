@@ -44,7 +44,7 @@ printf 'Hello from the host\n' > build/mnt/MESSAGE.TXT
 
 Unmount with `umount "$PWD/build/mnt"` on macOS or `fusermount3 -u "$PWD/build/mnt"` on Linux. To keep the mount process in the foreground, append `-f` to the mount command and use a second terminal for file operations. macOS may create additional AppleDouble files beginning with `._`.
 
-The wrapper serializes operations and supports directories, read/write, zero-filled extension, truncation, deletion, rename and fsync. Modes and ownership are synthesized. EFS1 has no Unix permission bits, symlinks, extended attributes or persistent open-file identifiers. Close files before moving or deleting them. A seek past EOF followed by a write allocates the intervening space.
+The wrapper serializes operations and supports directories, read/write, zero-filled extension, truncation, deletion, rename and fsync. The host FUSE adapter synthesizes mount-user ownership and modes independently of the guest. EFS1 has no symlinks, extended attributes or persistent open-file identifiers. Close files before moving or deleting them. A seek past EOF followed by a write allocates the intervening space.
 
 ## EFI64-DOS build
 
@@ -83,3 +83,14 @@ EFS1 has no journal, automatic repair, hard links or sparse files. Serialize acc
 ## License
 
 GPL-2.0-only. See [LICENSE](LICENSE).
+
+## Guest ownership and permissions
+
+The 256-byte inode keeps its file-type field and its first extent at offset
+64. Bytes 48 through 59 now hold 32-bit UID and GID fields followed by
+16-bit permissions and flags. `EFS_PERMISSIONS` distinguishes an explicit
+mode of 0000 from older uninitialized attributes. `EFS_IMMUTABLE` prevents
+data, metadata and directory changes, including by root. The guest maps
+legacy files to 0644, directories and executables to 0755, `/tmp` to
+0777 and `/etc/passwd` to 0600. The guest VFS checks caller credentials.
+Image tools are trusted offline editors.
