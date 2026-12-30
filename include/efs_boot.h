@@ -41,7 +41,7 @@ static int bootExtent(EfsBoot *v, EfsInode *n, unsigned index, EfsExtent *out) {
     return 1;
 }
 
-static uint32_t bootEfsKernel(EfsBoot *v, const char *path, uint32_t limit) {
+static uint32_t bootEfsRead(EfsBoot *v, const char *path, uint32_t limit, int kernel) {
     if (!v->blocks || !v->read(v->context, 0) || *path++ != '/') return 0;
     const EfsSuperblock *s = (const EfsSuperblock *)v->buf;
     if (s->magic != EFS_MAGIC || s->total_blocks != v->blocks ||
@@ -62,7 +62,7 @@ static uint32_t bootEfsKernel(EfsBoot *v, const char *path, uint32_t limit) {
         while (path[len] && path[len] != '/') ++len;
         if (len) {
             if (len > EFS_NAME_MAX || n.mode != EFS_DIR || n.size_bytes % 64) return 0;
-        } else if (n.mode != EFS_FILE || n.size_bytes < 112 || n.size_bytes > limit) return 0;
+        } else if (n.mode != EFS_FILE || n.size_bytes < (kernel ? 112 : 1) || n.size_bytes > limit) return 0;
         uint32_t pos = 0;
         id = 0;
         for (unsigned i=0; pos<n.size_bytes && !id; ++i) {
@@ -74,13 +74,20 @@ static uint32_t bootEfsKernel(EfsBoot *v, const char *path, uint32_t limit) {
                 uint32_t bytes = (uint32_t)n.size_bytes-pos;
                 if (bytes > EFS_BLOCK_SIZE) bytes = EFS_BLOCK_SIZE;
                 if (!len) {
+                    // A small configuration file stays in the caller's block buffer.
+                    if (!kernel) return bytes;
                     if (!pos && (v->buf[0]!='M' || v->buf[1]!='Z')) return 0;
                     if (!v->emit(v->context,pos,bytes,n.size_bytes)) return 0;
                 } else for (unsigned j=0; j<bytes; j+=64) {
                     const EfsDirEntry *d = (const EfsDirEntry *)(v->buf+j);
                     if (!d->inode_num || d->name_len != len || d->name[len]) continue;
                     unsigned k=0;
-                    while (k<len && d->name[k]==path[k]) ++k;
+                    while (k<len) {
+                        char c=d->name[k];
+                        if (!kernel && c>='A' && c<='Z') c+='a'-'A';
+                        if (c!=path[k]) break;
+                        ++k;
+                    }
                     if (k==len) { id=d->inode_num; break; }
                 }
                 pos += bytes;
@@ -91,5 +98,11 @@ static uint32_t bootEfsKernel(EfsBoot *v, const char *path, uint32_t limit) {
         path += len;
         if (*path) ++path;
     }
+}
+static uint32_t bootEfsKernel(EfsBoot *v,const char *path,uint32_t limit) {
+    return bootEfsRead(v,path,limit,1);
+}
+static inline uint32_t bootEfsConfig(EfsBoot *v,const char *path,uint32_t limit) {
+    return limit<=EFS_BLOCK_SIZE ? bootEfsRead(v,path,limit,0) : 0;
 }
 #endif

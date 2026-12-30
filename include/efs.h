@@ -43,7 +43,7 @@ typedef struct {
     uint64_t created_ts, modified_ts;
     uint32_t uid, gid;
     uint16_t permissions, flags;
-    uint8_t reserved[4];
+    uint32_t extra_links; // regular files only, zero for original single-name inodes
     EfsExtent extents[EFS_INLINE];
 } EfsInode;
 
@@ -82,10 +82,13 @@ const char *efs_error(int result);
 enum { EFS_PERMISSIONS=1, EFS_IMMUTABLE=2 };
 int efs_setattr(Efs *fs,const char *path,uint32_t uid,uint32_t gid,uint16_t permissions);
 int efs_create_as(Efs *fs,const char *path,uint32_t mode,uint32_t uid,uint32_t gid,uint16_t permissions);
+int efs_set_mtime(Efs *fs, const char *path, uint64_t seconds);
 int efs_touch(Efs *fs, const char *path);
+int efs_link(Efs *fs,const char *src,const char *dest);
 int efs_symlink(Efs *fs, const char *target, const char *path);
 int efs_lstat(Efs *fs, const char *path, EfsInode *out);
 int efs_stat(Efs *fs, const char *path, EfsInode *out);
+int efs_stat_id(Efs *fs, const char *path, EfsInode *out, uint32_t *id);
 int efs_create(Efs *fs, const char *path, uint32_t mode);
 // Prefer exact spellings, with ASCII case folding for DOS callers.
 void efs_dos_lookup(Efs *fs);

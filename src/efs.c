@@ -248,12 +248,13 @@ static int valid_name(const char *name, size_t len) {
 }
 
 typedef struct {
-    uint32_t parent;
+    uint32_t parent, names, extra;
     uint8_t mode, expected, state;
 } Reference;
 
 // Reconstruct the bitmap from the inode table, rejecting shared blocks.
-// Each live inode except root must have one parent and lead back to root.
+// Directories form a tree. A file may have multiple names, but its
+// recorded count must match the directory scan and its extents stay unique.
 static int check_volume(Efs *fs, Reference *refs) {
     uint64_t free_on_disk = fs->sb.free_blocks;
     fs->sb.free_blocks = fs->sb.total_blocks;
@@ -262,6 +263,8 @@ static int check_volume(Efs *fs, Reference *refs) {
     for (uint64_t id = 1; id <= fs->sb.inode_count; ++id) {
         TRY(load(fs, (uint32_t)id, &n));
         refs[id].mode = (uint8_t)n.inode.mode;
+        refs[id].extra=n.inode.extra_links;
+        if (n.inode.mode!=EFS_FILE && n.inode.extra_links) return EFS_CORRUPT;
         if (n.inode.indirect_ext_blk) {
             if (used(fs, n.inode.indirect_ext_blk)) return EFS_CORRUPT;
             mark(fs, n.inode.indirect_ext_blk, 1);
@@ -281,10 +284,12 @@ static int check_volume(Efs *fs, Reference *refs) {
             memcpy(&ent, fs->buf + pos % EFS_BLOCK_SIZE, sizeof(ent));
             uint32_t child = ent.inode_num;
             if (!child) continue;
-            if (child == EFS_ROOT || child > fs->sb.inode_count || refs[child].parent ||
+            if (child == EFS_ROOT || child > fs->sb.inode_count ||
+                (refs[child].parent && (refs[child].expected!=EFS_FILE || ent.file_type!=EFS_FILE)) ||
                 (ent.file_type != EFS_FILE && ent.file_type != EFS_DIR &&
                  !(id == EFS_ROOT && ent.file_type == EFS_SYMLINK)) ||
                 !valid_name(ent.name, ent.name_len) || ent.name[ent.name_len]) return EFS_CORRUPT;
+            if (++refs[child].names>65535) return EFS_CORRUPT;
             refs[child].parent = (uint32_t)id;
             refs[child].expected = ent.file_type;
         }
@@ -295,6 +300,7 @@ static int check_volume(Efs *fs, Reference *refs) {
     for (uint64_t id = 2; id <= fs->sb.inode_count; ++id) {
         if (refs[id].mode != refs[id].expected) return EFS_CORRUPT;
         if (!refs[id].mode) continue;
+        if (refs[id].names-1!=refs[id].extra) return EFS_CORRUPT;
         uint32_t p = (uint32_t)id;
         while (p && !refs[p].state) {
             refs[p].state = 1;
@@ -501,12 +507,16 @@ static int resolve(Efs *fs, const char *path, Lookup *at, Node *node) {
 }
 
 int efs_touch(Efs *fs, const char *path) {
+    return efs_set_mtime(fs,path,now(&fs->dev));
+}
+
+int efs_set_mtime(Efs *fs, const char *path, uint64_t seconds) {
     if (!fs->dev.write) return EFS_READONLY;
     Node node;
     Lookup at;
     TRY(resolve(fs, path, &at, &node));
     if (node.inode.flags&EFS_IMMUTABLE) return EFS_READONLY;
-    node.inode.modified_ts = now(&fs->dev);
+    node.inode.modified_ts = seconds;
     return inode_io(fs, at.id, &node.inode, 1);
 }
 
@@ -520,11 +530,16 @@ int efs_lstat(Efs *fs, const char *path, EfsInode *out) {
 }
 
 int efs_stat(Efs *fs, const char *path, EfsInode *out) {
+    return efs_stat_id(fs, path, out, NULL);
+}
+
+int efs_stat_id(Efs *fs, const char *path, EfsInode *out, uint32_t *id) {
     if (!out) return EFS_INVALID;
     Node node;
     Lookup at;
     TRY(resolve(fs, path, &at, &node));
     *out = node.inode;
+    if (id) *id = at.id;
     return EFS_OK;
 }
 
@@ -636,6 +651,44 @@ static int clear_slot(Efs *fs, Node *dir, uint64_t slot) {
     return EFS_OK;
 }
 
+int efs_link(Efs *fs,const char *src,const char *dest) {
+    if (!fs) return EFS_INVALID;
+    if (!fs->dev.write) return EFS_READONLY;
+    Lookup from,to;
+    Node file,dir;
+    TRY(walk(fs,src,&from,&file,0,0));
+    if (file.inode.mode!=EFS_FILE) return EFS_INVALID;
+    if (file.inode.extra_links>=65534) return EFS_FULL;
+    int rc=walk(fs,dest,&to,&dir,0,0);
+    if (!rc) return EFS_EXISTS;
+    if (rc!=EFS_NOTFOUND || to.name[to.len]) return rc;
+    if ((file.inode.flags|dir.inode.flags)&EFS_IMMUTABLE) return EFS_READONLY;
+    EfsDirEntry entry={.inode_num=from.id,.file_type=EFS_FILE,.name_len=to.len};
+    memcpy(entry.name,to.name,to.len);
+    uint64_t end=to.slot+sizeof entry;
+    TRY(reserve(fs,&dir,ceil_div(end,EFS_BLOCK_SIZE)));
+    file.inode.extra_links++;
+    TRY(inode_io(fs,from.id,&file.inode,1));
+    rc=transfer(fs,&dir,to.slot,NULL,&entry,sizeof entry);
+    if (rc) {
+        file.inode.extra_links--;
+        TRY(inode_io(fs,from.id,&file.inode,1));
+        return rc;
+    }
+    if (end>dir.inode.size_bytes) dir.inode.size_bytes=end;
+    return save(fs,to.parent,&dir);
+}
+
+static int drop_name(Efs *fs,uint32_t id,Node *n) {
+    if (n->inode.extra_links) {
+        n->inode.extra_links--;
+        return inode_io(fs,id,&n->inode,1);
+    }
+    trim(fs,n,0);
+    EfsInode empty={0};
+    return inode_io(fs,id,&empty,1);
+}
+
 int efs_rename(Efs *fs, const char *src, const char *dst) {
     if (!fs) return EFS_INVALID;
     if (!fs->dev.write) return EFS_READONLY;
@@ -666,9 +719,7 @@ int efs_rename(Efs *fs, const char *src, const char *dst) {
     TRY(transfer(fs, &dir, to.slot, NULL, &ent, sizeof(ent)));
     if (end > dir.inode.size_bytes) dir.inode.size_bytes = end;
     if (to.id) {
-        trim(fs, &node, 0);
-        EfsInode empty = {0};
-        TRY(inode_io(fs, to.id, &empty, 1));
+        TRY(drop_name(fs,to.id,&node));
     }
     if (to.parent != from.parent) {
         TRY(save(fs, to.parent, &dir));
@@ -690,9 +741,7 @@ int efs_remove(Efs *fs, const char *path) {
     TRY(load(fs, at.parent, &dir));
     if ((dir.inode.flags|n.inode.flags)&EFS_IMMUTABLE) return EFS_READONLY;
     TRY(clear_slot(fs, &dir, at.slot));
-    trim(fs, &n, 0);
-    EfsInode empty = {0};
-    TRY(inode_io(fs, at.id, &empty, 1));
+    TRY(drop_name(fs,at.id,&n));
     return save(fs, at.parent, &dir);
 }
 

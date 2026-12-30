@@ -44,7 +44,7 @@ printf 'Hello from the host\n' > build/mnt/MESSAGE.TXT
 
 Unmount with `umount "$PWD/build/mnt"` on macOS or `fusermount3 -u "$PWD/build/mnt"` on Linux. To keep the mount process in the foreground, append `-f` to the mount command and use a second terminal for file operations. macOS may create additional AppleDouble files beginning with `._`.
 
-The wrapper serializes operations and supports directories, read/write, zero-filled extension, truncation, deletion, rename and fsync. The host FUSE adapter synthesizes mount-user ownership and modes independently of the guest. EFS1 has no symlinks, extended attributes or persistent open-file identifiers. Close files before moving or deleting them. A seek past EOF followed by a write allocates the intervening space.
+The wrapper serializes operations and supports directories, read/write, zero-filled extension, truncation, deletion, rename and fsync. The host FUSE adapter synthesizes mount-user ownership and modes independently of the guest. EFS1 has no general-purpose symlinks, extended attributes or persistent open-file identifiers. Close files before moving or deleting them. A seek past EOF followed by a write allocates the intervening space.
 
 ## EFI64-DOS build
 
@@ -76,9 +76,11 @@ Each 24-byte extent describes a contiguous range in 4096-byte blocks. Logical ra
 
 Directories contain 64-byte entries. Inode number zero marks a reusable slot. Names occupy up to 55 bytes plus a NUL terminator. The byte length excludes the terminator.
 
+Regular files can have several names on one volume. The final four bytes before the inline extents hold the number of additional names. Zero preserves the original one-name layout. The mount scan verifies this count. Deletion and rename release the inode only after the last name disappears. Older EFS tools reject volumes while multiple names point to an inode. Upgrade the tools and kernel together before using hard links.
+
 Mounting scans the inode table and directories, checks parent links and extent ownership, and compares the reconstructed bitmap and free count with disk. The bitmap stays in memory while mounted. The mount scan also needs temporary space proportional to the inode count.
 
-EFS1 has no journal, automatic repair, hard links or sparse files. Serialize access. A failed device transfer disables further I/O on that mount. Unmount and check the volume before reuse. An interrupted update can leave inconsistent metadata that prevents mounting.
+EFS1 has no journal, automatic repair or sparse files. Serialize access. A failed device transfer disables further I/O on that mount. Unmount and check the volume before reuse. An interrupted update can leave inconsistent metadata that prevents mounting.
 
 ## License
 
