@@ -40,7 +40,7 @@ static int boot_emit(void *ctx, uint32_t pos, uint32_t len, uint32_t size) {
 }
 
 int main(void) {
-    EfsDevice dev = {NULL, BLOCKS, read_block, write_block, NULL};
+    EfsDevice dev = {NULL, BLOCKS, read_block, write_block, NULL, NULL};
     Efs *fs;
     EfsInode ino;
     unsigned char buf[EFS_BLOCK_SIZE];

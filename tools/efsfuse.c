@@ -25,6 +25,8 @@ static int read_block(void *ctx, uint64_t block, void *buf) {
     return pread(fd, buf, EFS_BLOCK_SIZE, base + (off_t)(block * EFS_BLOCK_SIZE)) != EFS_BLOCK_SIZE;
 }
 
+static int flush_efs(void *ctx) { return ((void)ctx, fsync(fd)); }
+
 static int write_block(void *ctx, uint64_t block, const void *buf) {
     (void)ctx;
     return pwrite(fd, buf, EFS_BLOCK_SIZE, base + (off_t)(block * EFS_BLOCK_SIZE)) != EFS_BLOCK_SIZE;
@@ -200,7 +202,7 @@ static int mount_image(void) {
         bytes = (uint64_t)count*512;
     }
     if (bytes % EFS_BLOCK_SIZE) return EFS_CORRUPT;
-    EfsDevice device = {NULL, bytes/EFS_BLOCK_SIZE, read_block, write_block, timestamp};
+    EfsDevice device = {NULL, bytes/EFS_BLOCK_SIZE, read_block, write_block, timestamp, flush_efs};
     return efs_mount(&fs, &device);
 }
 

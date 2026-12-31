@@ -11,6 +11,8 @@ extern "C" {
 
 #define EFS_MAGIC 0x31534645ULL
 #define EFS_BLOCK_SIZE 4096u
+#define EFS_RING_BLOCKS 1024u
+enum { EFS_CLEAN = 0, EFS_DIRTY = 1 };
 #define EFS_NAME_MAX 55u
 #define EFS_ROOT 1u
 #define EFS_INLINE 8u
@@ -30,7 +32,11 @@ typedef struct {
     uint64_t magic, total_blocks, free_blocks;
     uint64_t bitmap_start_blk, bitmap_blocks;
     uint64_t inode_table_blk, inode_count, data_start_blk;
-    uint8_t reserved[4032];
+    uint8_t reserved[8]; // volume identifier
+    char journal_magic[8];
+    uint32_t journal_state, journal_head;
+    uint64_t journal_seq;
+    uint8_t padding[4000];
 } EfsSuperblock;
 
 typedef struct {
@@ -69,11 +75,17 @@ typedef struct {
     int (*read)(void *, uint64_t block, void *data);
     int (*write)(void *, uint64_t block, const void *data);
     uint64_t (*now)(void *);
+    // Durable write barrier. Required on writable journaled volumes.
+    int (*flush)(void *);
 } EfsDevice;
 
 typedef struct Efs Efs;
 
+// 0 legacy/volatile, 1 clean journal, 2 recovered transaction
+int efs_journal_status(const Efs *fs);
 int efs_format(const EfsDevice *device, uint32_t inode_count);
+/* Size-constrained optical media use the 33-block journal. */
+int efs_format_compact(const EfsDevice *device, uint32_t inode_count);
 int efs_mount(Efs **result, const EfsDevice *device);
 void efs_unmount(Efs *fs);
 const EfsSuperblock *efs_info(const Efs *fs);

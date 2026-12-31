@@ -18,6 +18,8 @@ static int read_block(void *ctx, uint64_t b, void *data) {
     return pread(*(int *)ctx, data, EFS_BLOCK_SIZE, (off_t)(b * EFS_BLOCK_SIZE)) != EFS_BLOCK_SIZE;
 }
 
+static int flush_efs(void *ctx) { return fsync(*(int *)ctx); }
+
 static int write_block(void *ctx, uint64_t b, const void *data) {
     return pwrite(*(int *)ctx, data, EFS_BLOCK_SIZE, (off_t)(b * EFS_BLOCK_SIZE)) != EFS_BLOCK_SIZE;
 }
@@ -34,10 +36,10 @@ static uint64_t number(const char *s, uint64_t max) {
     return errno || *end || *s < '0' || *s > '9' || v > max ? 0 : v;
 }
 
-static int put(Efs *fs, const char *src, const char *dst) {
+static int put(Efs *fs, const char *src, const char *dst, unsigned mode) {
     FILE *in = fopen(src, "rb");
     if (!in) { perror(src); return EFS_IO; }
-    int rc = efs_create(fs, dst, EFS_FILE);
+    int rc = mode ? efs_create_as(fs,dst,EFS_FILE,0,0,mode) : efs_create(fs,dst,EFS_FILE);
     if (rc) { fclose(in); return rc; }
     uint8_t buf[65536];
     uint64_t offset = 0;
@@ -73,6 +75,7 @@ static int get(Efs *fs, const char *src, const char *dst) {
 
 static int run(Efs *fs, int argc, char **argv) {
     const char *cmd = argv[1], *path = argc > 3 ? argv[3] : "/";
+    if (!strcmp(cmd, "link")) return efs_link(fs, path, argv[4]);
     if (!strcmp(cmd, "symlink")) return efs_symlink(fs, path, argv[4]);
     if (!strcmp(cmd, "readlink")) {
         EfsInode n;
@@ -84,7 +87,9 @@ static int run(Efs *fs, int argc, char **argv) {
     }
     if (!strcmp(cmd, "mkdir")) return efs_create(fs, path, EFS_DIR);
     if (!strcmp(cmd, "rm")) return efs_remove(fs, path);
-    if (!strcmp(cmd, "put")) return put(fs, path, argv[4]);
+    if (!strcmp(cmd, "put")) return put(fs, path, argv[4], 0);
+    if (!strcmp(cmd, "put-exec")) return put(fs, path, argv[4], 0755);
+    if (!strcmp(cmd, "put-0440")) return put(fs, path, argv[4], 0440);
     if (!strcmp(cmd, "get")) return get(fs, path, argv[4]);
     if (!strcmp(cmd, "cat")) return get(fs, path, NULL);
     if (!strcmp(cmd, "ls")) {
@@ -103,19 +108,20 @@ static int run(Efs *fs, int argc, char **argv) {
 
 int main(int argc, char **argv) {
     const char *cmd = argc >= 3 ? argv[1] : "";
-    int mkfs = !strcmp(cmd, "mkfs");
+    int compact = !strcmp(cmd, "mkfs-compact");
+    int mkfs = compact || !strcmp(cmd, "mkfs");
     int edit = !strcmp(cmd, "mkdir") || !strcmp(cmd, "rm");
-    int put_file = !strcmp(cmd, "put") || !strcmp(cmd, "symlink");
+    int put_file = !strcmp(cmd, "put") || !strcmp(cmd, "put-exec") || !strcmp(cmd, "put-0440") || !strcmp(cmd, "symlink") || !strcmp(cmd, "link");
     if (!((mkfs && (argc == 4 || argc == 5)) ||
           (!strcmp(cmd, "info") && argc == 3) ||
           (!strcmp(cmd, "ls") && (argc == 3 || argc == 4)) ||
           ((edit || !strcmp(cmd, "readlink") || !strcmp(cmd, "cat")) && argc == 4) ||
           ((put_file || !strcmp(cmd, "get")) && argc == 5))) {
-        fputs("Usage: efsctl mkfs IMAGE BLOCKS [INODES]\n"
+        fputs("Usage: efsctl mkfs|mkfs-compact IMAGE BLOCKS [INODES]\n"
               "       efsctl info IMAGE | ls IMAGE [DIR]\n"
-              "       efsctl symlink IMAGE TARGET PATH\n"
+              "       efsctl link|symlink IMAGE TARGET PATH\n"
               "       efsctl mkdir|rm|cat|readlink IMAGE PATH\n"
-              "       efsctl put IMAGE HOST_FILE PATH | get IMAGE PATH HOST_FILE\n", stderr);
+              "       efsctl put|put-exec|put-0440 IMAGE HOST_FILE PATH | get IMAGE PATH HOST_FILE\n", stderr);
         return 2;
     }
     int writable = mkfs || edit || put_file;
@@ -128,7 +134,7 @@ int main(int argc, char **argv) {
         close(fd);
         return 1;
     }
-    EfsDevice dev = {&fd, 0, read_block, writable ? write_block : NULL, timestamp};
+    EfsDevice dev = {&fd, 0, read_block, writable ? write_block : NULL, timestamp, flush_efs};
     int rc = EFS_INVALID;
     if (mkfs) {
         dev.blocks = number(argv[3], INT64_MAX / EFS_BLOCK_SIZE);
@@ -138,7 +144,8 @@ int main(int argc, char **argv) {
         if (argc == 5) count = number(argv[4], UINT32_MAX);
         if (dev.blocks && count)
             rc = ftruncate(fd, (off_t)(dev.blocks * EFS_BLOCK_SIZE)) ?
-                 EFS_IO : efs_format(&dev, (uint32_t)count);
+                 EFS_IO : compact ? efs_format_compact(&dev, (uint32_t)count) :
+                 efs_format(&dev, (uint32_t)count);
     } else {
         struct stat st;
         if (fstat(fd, &st)) rc = EFS_IO;

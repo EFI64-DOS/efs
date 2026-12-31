@@ -56,9 +56,9 @@ cmake -S . -B build/target \
 cmake --build build/target
 ```
 
-Include [efs.h](include/efs.h) and link the archive or use the CMake target `EFS::efs` via `add_subdirectory`. The library requires calloc, free, memchr, memcmp, memcpy and memset.
+Include [efs.h](include/efs.h) and link the archive or use the CMake target `EFS::efs` via `add_subdirectory`. The library requires malloc, calloc, free, memchr, memcmp, memcpy and memset.
 
-1. Fill an `EfsDevice` with the volume block count, device context and callbacks. Each transfer reads or writes exactly 4096 bytes and returns zero on success. For a 512-byte sector device, transfer eight sectors beginning at `partition_start_lba + 8 * block`. Convert a successful EFI64-DOS disk call to zero. Supply a null write callback for read-only access. Optional `now` returns Unix seconds, defaulting to zero.
+1. Fill an `EfsDevice` with the volume block count, device context and callbacks. Each transfer reads or writes exactly 4096 bytes and returns zero on success. For a 512-byte sector device, transfer eight sectors beginning at `partition_start_lba + 8 * block`. Convert a successful EFI64-DOS disk call to zero. Supply a null write callback for read-only access. Optional `now` returns Unix seconds, defaulting to zero. The `flush` callback must return zero only after all previous writes are durable. Set it to NULL for volatile devices.
 2. Call `efs_format(&device, inode_count)` only to initialize a volume. **Formatting destroys existing filesystem metadata.** Open a formatted volume with `efs_mount(&fs, &device)`. Keep the callback context alive until `efs_unmount(fs)`.
 3. Use `efs_create` with `EFS_FILE` or `EFS_DIR`, then `efs_read`, `efs_write`, `efs_truncate`, `efs_stat`, `efs_readdir`, `efs_rename` and `efs_remove`. Paths start at root, accept either slash style and compare names byte for byte. The kernel enables `efs_dos_lookup` for ASCII case-insensitive fallback, preferring an exact match. Avoid filenames differing only by case on DOS volumes. Dot and double-dot components are invalid. Writes can start anywhere through EOF. Extend with truncate for zero-filled bytes. Only empty directories can be removed.
 4. Functions report negative errors through `efs_error`. A read at EOF succeeds with zero bytes. Directory enumeration takes a cursor initialized to zero and returns 1 per entry and 0 at the end.
@@ -80,7 +80,39 @@ Regular files can have several names on one volume. The final four bytes before 
 
 Mounting scans the inode table and directories, checks parent links and extent ownership, and compares the reconstructed bitmap and free count with disk. The bitmap stays in memory while mounted. The mount scan also needs temporary space proportional to the inode count.
 
-EFS1 has no journal, automatic repair or sparse files. Serialize access. A failed device transfer disables further I/O on that mount. Unmount and check the volume before reuse. An interrupted update can leave inconsistent metadata that prevents mounting.
+## Ordered metadata journal
+
+On devices with a flush callback, a new volume with more than 1,088 initially
+free blocks reserves the last 1,024 blocks (4 MiB) as a circular redo journal.
+The superblock has `EFSJNL02` at byte 72, a 32-bit state at 80, a 32-bit
+head at 84 and a 64-bit sequence at 88. A clean head names the next slot.
+The header and its payload can wrap independently at the end of the ring.
+
+Serialize calls per volume. Each mutating call can stage 32 distinct metadata
+blocks including directories, allocation maps and indirect blocks. Larger
+transactions return EFS_FULL. The writer flushes file data and redo images,
+then the checksummed record header, then publishes `EFS_DIRTY` (1). Once
+home metadata is durable it advances the head and sequence and publishes
+`EFS_CLEAN` (0). Recovery replays only the committed record at a dirty head.
+This assumes atomic 512-byte sector writes and working storage barriers.
+In-place file contents and sequences of API calls are not atomic.
+
+The El Torito ISO builder requests `efsctl mkfs-compact` for its
+size-limited optical volume. This keeps the 33-block EFSJNL01 journal.
+The default formatter for writable images and installed disks is unchanged.
+
+Volumes with 65 through 1,088 initially free blocks and a flush callback
+use the 33-block `EFSJNL01` journal. Smaller volumes and devices without
+a flush callback use the unjournaled layout. Existing volumes keep their
+format. Update the kernel and tools together, back up, reformat and restore
+to migrate.
+
+Mount verifies the header, destinations, payload CRCs and the complete overlaid
+filesystem before replay. A read-only mount keeps the overlay in memory.
+`efs_journal_status()` reports 0 for legacy, 1 for clean or 2 for recovered.
+A failed transfer disables I/O until remount. Corrupt records stop the mount.
+Firmware loads the kernel before this recovery path runs, so keep recovery
+media available when replacing boot files. EFS does not support sparse files.
 
 ## License
 

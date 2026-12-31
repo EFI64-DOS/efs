@@ -1,0 +1,8 @@
+config EFS_MIB
+    int "Writable EFS size (MiB)"
+    range 8 2048
+    default 16 if MINIMAL
+    default 64
+    help
+      The raw disk also contains the boot partition and partition table.
+      Larger toolchains may need hundreds of MiB.

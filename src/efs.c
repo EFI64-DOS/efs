@@ -24,7 +24,13 @@ typedef struct {
     EfsIndirect extra;
 } Node;
 
+#define JMAX 32
 struct Efs {
+    uint64_t limit, dest[JMAX];
+    uint8_t *redo[JMAX];
+    unsigned count;
+    int journal;
+    unsigned ring;
     EfsDevice dev;
     EfsSuperblock sb;
     uint8_t *bitmap;
@@ -46,6 +52,11 @@ static uint64_t now(const EfsDevice *d) {
 static int read_block(Efs *fs, uint64_t block, void *out) {
     if (fs->failed) return EFS_IO;
     if (block >= fs->dev.blocks) return EFS_CORRUPT;
+    for (unsigned i = 0; i < fs->count; ++i)
+        if (fs->dest[i] == block) {
+            memcpy(out, fs->redo[i], EFS_BLOCK_SIZE);
+            return EFS_OK;
+        }
     if (fs->dev.read(fs->dev.context, block, out)) {
         fs->failed = 1;
         return EFS_IO;
@@ -53,7 +64,7 @@ static int read_block(Efs *fs, uint64_t block, void *out) {
     return EFS_OK;
 }
 
-static int write_block(Efs *fs, uint64_t block, const void *in) {
+static int direct_write(Efs *fs, uint64_t block, const void *in) {
     if (!fs->dev.write) return EFS_READONLY;
     if (fs->failed) return EFS_IO;
     if (block >= fs->dev.blocks) return EFS_CORRUPT;
@@ -63,6 +74,8 @@ static int write_block(Efs *fs, uint64_t block, const void *in) {
     }
     return EFS_OK;
 }
+
+#include "journal.inc"
 
 // Inode numbers are one-based. The root occupies the first table slot.
 static int inode_io(Efs *fs, uint32_t id, EfsInode *inode, int writing) {
@@ -102,8 +115,14 @@ static void mark(Efs *fs, uint64_t b, int allocate) {
 
 static int flush_map(Efs *fs) {
     if (fs->dirty_first == UINT64_MAX) return EFS_OK;
-    for (uint64_t b = fs->dirty_first; b <= fs->dirty_last; ++b)
-        TRY(write_block(fs, fs->sb.bitmap_start_blk + b, fs->bitmap + b * EFS_BLOCK_SIZE));
+    for (uint64_t b = fs->dirty_first; b <= fs->dirty_last; ++b) {
+        uint8_t *map = fs->bitmap + b * EFS_BLOCK_SIZE;
+        if (fs->journal) {
+            TRY(read_block(fs, 1 + b, fs->buf));
+            if (!memcmp(fs->buf, map, EFS_BLOCK_SIZE)) continue;
+        }
+        TRY(write_block(fs, 1 + b, map));
+    }
     fs->dirty_first = UINT64_MAX;
     fs->dirty_last = 0;
     return write_block(fs, 0, &fs->sb);
@@ -124,16 +143,28 @@ static int layout(EfsSuperblock *s, uint64_t blocks, uint64_t count) {
     return EFS_OK;
 }
 
-int efs_format(const EfsDevice *d, uint32_t count) {
+static int format_volume(const EfsDevice *d, uint32_t count, int compact) {
     if (!d || !d->write) return EFS_INVALID;
     Efs fs = {.dev = *d};
     TRY(layout(&fs.sb, d->blocks, count));
     // Invalidate any previous superblock before publishing the new metadata.
     TRY(write_block(&fs, 0, fs.buf));
+    uint64_t limit = d->blocks;
+    if (d->flush && fs.sb.free_blocks > 2 * JMAX) {
+        TRY(barrier(&fs));
+        unsigned ring=!compact && fs.sb.free_blocks > EFS_RING_BLOCKS+2*JMAX;
+        unsigned blocks=ring ? EFS_RING_BLOCKS : JMAX+1;
+        memcpy(fs.sb.journal_magic,ring ? "EFSJNL02" : "EFSJNL01",8);
+        limit -= blocks;
+        fs.sb.free_blocks -= blocks;
+        TRY(write_block(&fs, limit, fs.buf));
+    }
     for (uint64_t i = 0; i < fs.sb.bitmap_blocks; ++i) {
         memset(fs.buf, 0, sizeof(fs.buf));
         for (uint64_t bit = 0; bit < BITS && i * BITS + bit < fs.sb.data_start_blk; ++bit)
             fs.buf[bit / 8] |= (uint8_t)(1u << (bit % 8));
+        for (uint64_t b = limit; b < d->blocks; ++b)
+            if (b / BITS == i) fs.buf[b % BITS / 8] |= 1u << (b % 8);
         TRY(write_block(&fs, 1 + i, fs.buf));
     }
     uint64_t ts = now(d);
@@ -144,7 +175,17 @@ int efs_format(const EfsDevice *d, uint32_t count) {
         TRY(write_block(&fs, i, fs.buf));
         if (i == fs.sb.inode_table_blk) memset(fs.buf, 0, sizeof(fs.buf));
     }
-    return write_block(&fs, 0, &fs.sb);
+    TRY(barrier(&fs));
+    TRY(write_block(&fs, 0, &fs.sb));
+    return barrier(&fs);
+}
+
+int efs_format(const EfsDevice *d, uint32_t count) {
+    return format_volume(d,count,0);
+}
+
+int efs_format_compact(const EfsDevice *d, uint32_t count) {
+    return format_volume(d,count,1);
 }
 
 static EfsExtent *extent(Node *n, unsigned i) {
@@ -156,7 +197,7 @@ static unsigned extent_count(const Node *n) {
 }
 
 static int valid_block(Efs *fs, uint64_t b) {
-    return b >= fs->sb.data_start_blk && b < fs->sb.total_blocks;
+    return b >= fs->sb.data_start_blk && b < fs->limit;
 }
 
 // Root directory links only. Targets are relative so FUSE stays on the volume.
@@ -186,7 +227,7 @@ static int load(Efs *fs, uint32_t id, Node *n) {
     for (unsigned i = 0; i < extent_count(n); ++i) {
         EfsExtent *e = extent(n, i);
         if (!valid_block(fs, e->physical_blk) || !e->block_count ||
-            e->block_count > fs->sb.total_blocks - e->physical_blk ||
+            e->block_count > fs->limit - e->physical_blk ||
             e->logical_blk != logical || e->block_count > fs->sb.total_blocks - logical)
             return EFS_CORRUPT;
         logical += e->block_count;
@@ -233,7 +274,8 @@ static int transfer(Efs *fs, Node *n, uint64_t pos, void *out, const void *in,
                 memcpy(fs->buf + start, in, count);
                 in = (const uint8_t *)in + count;
             } else memset(fs->buf + start, 0, count);
-            TRY(write_block(fs, block, fs->buf));
+            if (n->inode.mode == EFS_FILE) TRY(direct_write(fs, block, fs->buf));
+            else TRY(write_block(fs, block, fs->buf));
         }
         bytes -= count;
         pos += count;
@@ -258,6 +300,7 @@ typedef struct {
 static int check_volume(Efs *fs, Reference *refs) {
     uint64_t free_on_disk = fs->sb.free_blocks;
     fs->sb.free_blocks = fs->sb.total_blocks;
+    for (uint64_t b = fs->limit; b < fs->sb.total_blocks; b++) mark(fs, b, 1);
     for (uint64_t b = 0; b < fs->sb.data_start_blk; ++b) mark(fs, b, 1);
     Node n;
     for (uint64_t id = 1; id <= fs->sb.inode_count; ++id) {
@@ -340,6 +383,8 @@ int efs_mount(Efs **out, const EfsDevice *d) {
         rc = EFS_CORRUPT;
         goto fail;
     }
+    rc = recover(fs);
+    if (rc) goto fail;
     rc = EFS_NOMEM;
     if (expected.bitmap_blocks > SIZE_MAX / EFS_BLOCK_SIZE ||
         expected.inode_count >= SIZE_MAX / sizeof(Reference)) goto fail;
@@ -350,6 +395,14 @@ int efs_mount(Efs **out, const EfsDevice *d) {
     rc = check_volume(fs, refs);
     free(refs);
     if (rc) goto fail;
+    if (fs->count) {
+        if (d->write) {
+            rc = checkpoint(fs);
+            if (rc) goto fail;
+            discard(fs);
+        }
+        fs->journal = 2;
+    }
     *out = fs;
     return EFS_OK;
 fail:
@@ -358,7 +411,7 @@ fail:
 }
 
 void efs_unmount(Efs *fs) {
-    if (fs) free(fs->bitmap);
+    if (fs) { discard(fs); free(fs->bitmap); }
     free(fs);
 }
 
@@ -386,7 +439,7 @@ static void trim(Efs *fs, Node *n, uint64_t keep) {
 }
 
 static uint64_t next_free(Efs *fs) {
-    while (fs->hint < fs->sb.total_blocks && used(fs, fs->hint)) ++fs->hint;
+    while (fs->hint < fs->limit && used(fs, fs->hint)) ++fs->hint;
     return fs->hint;
 }
 
@@ -507,10 +560,12 @@ static int resolve(Efs *fs, const char *path, Lookup *at, Node *node) {
 }
 
 int efs_touch(Efs *fs, const char *path) {
+    if (!fs) return EFS_INVALID;
     return efs_set_mtime(fs,path,now(&fs->dev));
 }
 
-int efs_set_mtime(Efs *fs, const char *path, uint64_t seconds) {
+static int op_set_mtime(Efs *fs, const char *path, uint64_t seconds) {
+    if (!fs) return EFS_INVALID;
     if (!fs->dev.write) return EFS_READONLY;
     Node node;
     Lookup at;
@@ -543,7 +598,7 @@ int efs_stat_id(Efs *fs, const char *path, EfsInode *out, uint32_t *id) {
     return EFS_OK;
 }
 
-int efs_setattr(Efs *fs,const char *path,uint32_t uid,uint32_t gid,uint16_t permissions) {
+static int op_setattr(Efs *fs,const char *path,uint32_t uid,uint32_t gid,uint16_t permissions) {
     if (!fs || !fs->dev.write) return EFS_READONLY;
     Node n;
     Lookup at;
@@ -564,13 +619,13 @@ int efs_create(Efs *fs, const char *path, uint32_t mode) {
 static int create_node(Efs *fs,const char *path,uint32_t mode,uint32_t uid,uint32_t gid,
                        uint16_t permissions,const char *target);
 
-int efs_symlink(Efs *fs, const char *target, const char *path) {
+static int op_symlink(Efs *fs, const char *target, const char *path) {
     if (!fs || !target || !link_target(target) || !path || *path != '/' ||
         strcmp(path, target+3)) return EFS_INVALID;
     return create_node(fs,path,EFS_SYMLINK,0,0,0777,target);
 }
 
-int efs_create_as(Efs *fs,const char *path,uint32_t mode,uint32_t uid,uint32_t gid,uint16_t permissions) {
+static int op_create_as(Efs *fs,const char *path,uint32_t mode,uint32_t uid,uint32_t gid,uint16_t permissions) {
     if (!fs || (mode != EFS_FILE && mode != EFS_DIR)) return EFS_INVALID;
     return create_node(fs,path,mode,uid,gid,permissions,NULL);
 }
@@ -651,7 +706,7 @@ static int clear_slot(Efs *fs, Node *dir, uint64_t slot) {
     return EFS_OK;
 }
 
-int efs_link(Efs *fs,const char *src,const char *dest) {
+static int op_link(Efs *fs,const char *src,const char *dest) {
     if (!fs) return EFS_INVALID;
     if (!fs->dev.write) return EFS_READONLY;
     Lookup from,to;
@@ -689,7 +744,7 @@ static int drop_name(Efs *fs,uint32_t id,Node *n) {
     return inode_io(fs,id,&empty,1);
 }
 
-int efs_rename(Efs *fs, const char *src, const char *dst) {
+static int op_rename(Efs *fs, const char *src, const char *dst) {
     if (!fs) return EFS_INVALID;
     if (!fs->dev.write) return EFS_READONLY;
     Lookup from, to;
@@ -730,7 +785,7 @@ int efs_rename(Efs *fs, const char *src, const char *dst) {
     return save(fs, from.parent, &dir);
 }
 
-int efs_remove(Efs *fs, const char *path) {
+static int op_remove(Efs *fs, const char *path) {
     if (!fs) return EFS_INVALID;
     if (!fs->dev.write) return EFS_READONLY;
     Node n, dir;
@@ -761,7 +816,7 @@ int efs_read(Efs *fs, const char *path, uint64_t offset, void *data,
     return EFS_OK;
 }
 
-int efs_write(Efs *fs, const char *path, uint64_t offset, const void *data, size_t length) {
+static int op_write(Efs *fs, const char *path, uint64_t offset, const void *data, size_t length) {
     if (!fs || (!data && length) || length > UINT64_MAX - offset) return EFS_INVALID;
     if (!fs->dev.write) return EFS_READONLY;
     Node n;
@@ -778,7 +833,7 @@ int efs_write(Efs *fs, const char *path, uint64_t offset, const void *data, size
     return save(fs, at.id, &n);
 }
 
-int efs_truncate(Efs *fs, const char *path, uint64_t size) {
+static int op_truncate(Efs *fs, const char *path, uint64_t size) {
     if (!fs) return EFS_INVALID;
     if (!fs->dev.write) return EFS_READONLY;
     Node n;
@@ -805,4 +860,40 @@ const char *efs_error(int result) {
     };
     if (result > 0 || result < EFS_NAMETOOLONG) return "unknown error";
     return messages[-result];
+}
+
+int efs_set_mtime(Efs *fs, const char *path, uint64_t seconds) {
+    return finish(fs, op_set_mtime(fs, path, seconds));
+}
+
+int efs_setattr(Efs *fs,const char *path,uint32_t uid,uint32_t gid,uint16_t permissions) {
+    return finish(fs, op_setattr(fs, path, uid, gid, permissions));
+}
+
+int efs_symlink(Efs *fs, const char *target, const char *path) {
+    return finish(fs, op_symlink(fs, target, path));
+}
+
+int efs_create_as(Efs *fs,const char *path,uint32_t mode,uint32_t uid,uint32_t gid,uint16_t permissions) {
+    return finish(fs, op_create_as(fs, path, mode, uid, gid, permissions));
+}
+
+int efs_link(Efs *fs,const char *src,const char *dest) {
+    return finish(fs, op_link(fs, src, dest));
+}
+
+int efs_rename(Efs *fs, const char *src, const char *dst) {
+    return finish(fs, op_rename(fs, src, dst));
+}
+
+int efs_remove(Efs *fs, const char *path) {
+    return finish(fs, op_remove(fs, path));
+}
+
+int efs_write(Efs *fs, const char *path, uint64_t offset, const void *data, size_t length) {
+    return finish(fs, op_write(fs, path, offset, data, length));
+}
+
+int efs_truncate(Efs *fs, const char *path, uint64_t size) {
+    return finish(fs, op_truncate(fs, path, size));
 }
